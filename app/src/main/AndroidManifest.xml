@@ -44,6 +44,16 @@
     <uses-permission
         android:name="android.permission.ACCESS_NETWORK_STATE" />
 
+    <!-- Foreground Service & Notification Permissions -->
+    <uses-permission
+        android:name="android.permission.FOREGROUND_SERVICE" />
+
+    <uses-permission
+        android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+
+    <uses-permission
+        android:name="android.permission.POST_NOTIFICATIONS" />
+
 
     <!-- ========================= -->
     <!-- Application               -->
@@ -76,6 +86,12 @@
             android:name=".OfflineMapActivity"
             android:label="CrisisMesh Map"
             android:theme="@style/Theme.AppCompat.Light.NoActionBar" />
+
+        <service
+            android:name=".MeshForegroundService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
 
     </application>
 

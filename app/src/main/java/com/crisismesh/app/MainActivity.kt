@@ -1,16 +1,19 @@
 package com.crisismesh.app
 
 import android.Manifest
-import android.R
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager as AndroidBluetoothManager
+import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
+import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.location.Location
 import android.location.LocationManager
 import android.os.Build
 import android.os.Bundle
+import android.os.IBinder
 import android.provider.Settings
 import android.util.Log
 import android.view.View
@@ -25,7 +28,6 @@ import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -36,8 +38,9 @@ import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var crisisBluetooth: BluetoothManager
-    private lateinit var gatewayUploader: GatewayUploader
+    private var meshService: MeshForegroundService? = null
+    private var serviceBound = false
+    private var bindRequested = false
 
     // =========================================================
     // UI COMPONENTS
@@ -88,14 +91,23 @@ class MainActivity : AppCompatActivity() {
             ActivityResultContracts.RequestMultiplePermissions()
         ) { permissions ->
 
-            val allGranted =
-                permissions.values.all { it }
+            val btRequiredGranted =
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    isPermissionGranted(Manifest.permission.BLUETOOTH_SCAN) &&
+                        isPermissionGranted(Manifest.permission.BLUETOOTH_ADVERTISE) &&
+                        isPermissionGranted(Manifest.permission.BLUETOOTH_CONNECT)
+                } else {
+                    isPermissionGranted(Manifest.permission.BLUETOOTH) &&
+                        isPermissionGranted(Manifest.permission.BLUETOOTH_ADMIN) &&
+                        (isPermissionGranted(Manifest.permission.ACCESS_FINE_LOCATION) ||
+                            isPermissionGranted(Manifest.permission.ACCESS_COARSE_LOCATION))
+                }
 
-            if (allGranted) {
-
+            if (btRequiredGranted) {
                 startCrisisMesh()
-
             } else {
+                val deniedList = permissions.filterValues { !it }.keys
+                Log.w("MainActivity", "Missing required permissions: $deniedList")
 
                 bluetoothStatus.text =
                     "Bluetooth: Nearby device permission required"
@@ -165,233 +177,170 @@ class MainActivity : AppCompatActivity() {
         }
 
     // =========================================================
-    // ON CREATE
+    // FOREGROUND SERVICE BINDING & LISTENERS
     // =========================================================
 
-    override fun onCreate(
-        savedInstanceState: Bundle?
-    ) {
+    private val uploadListener = object : GatewayUploader.Listener {
+        override fun onUploadStatusChanged(message: String) {
+            runOnUiThread {
+                cloudStatus.text = message
+            }
+        }
+    }
 
+    private val bluetoothListener = object : BluetoothManager.Listener {
+
+        override fun onStatusChanged(status: String) {
+            runOnUiThread {
+                bluetoothStatus.text = "Bluetooth: $status"
+
+                if (
+                    status.contains("CrisisMesh connection ready", ignoreCase = true) ||
+                    status.contains("CrisisMesh ready", ignoreCase = true)
+                ) {
+                    sendSosButton.isEnabled = true
+                    sosStatus.text = "SOS ready — CrisisMesh peer connected"
+                    scanButton.text = "CONNECTED TO CRISIS MESH PEER"
+                }
+            }
+        }
+
+        override fun onDeviceFound(deviceName: String) {
+            runOnUiThread {
+                bluetoothStatus.text = "Bluetooth: Found $deviceName"
+                scanButton.text = "DEVICE FOUND — CONNECTING..."
+                sosStatus.text = "Connecting to $deviceName..."
+            }
+        }
+
+        override fun onConnected(deviceName: String) {
+            runOnUiThread {
+                bluetoothStatus.text = "Bluetooth: Connected to $deviceName"
+                sosStatus.text = "SOS ready — connected to $deviceName"
+                sendSosButton.isEnabled = true
+                scanButton.text = "CONNECTED TO CRISIS MESH PEER"
+
+                Toast.makeText(
+                    this@MainActivity,
+                    "CrisisMesh peer connected",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+
+        override fun onDisconnected() {
+            runOnUiThread {
+                bluetoothStatus.text = "Bluetooth: Not connected"
+                sosStatus.text = "SOS prepared — scan for a nearby device"
+                sendSosButton.isEnabled = true
+                scanButton.text = "SCAN FOR NEARBY DEVICES"
+            }
+        }
+
+        override fun onMessageReceived(packet: MeshPacket) {
+            runOnUiThread {
+                renderReceivedPacket(packet, showToast = true)
+            }
+        }
+
+        override fun onError(message: String) {
+            runOnUiThread {
+                bluetoothStatus.text = "Bluetooth: $message"
+                sendSosButton.isEnabled = true
+            }
+        }
+    }
+
+    private val serviceConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            val service = (binder as? MeshForegroundService.LocalBinder)?.getService() ?: return
+            meshService = service
+            serviceBound = true
+            service.attachListeners(bluetoothListener, uploadListener)
+
+            bluetoothStatus.text = "Bluetooth: ${service.latestStatus}"
+            cloudStatus.text = service.latestCloudStatus
+            service.latestReceivedPacket?.let { packet ->
+                renderReceivedPacket(packet, showToast = false)
+            }
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            serviceBound = false
+            meshService = null
+        }
+    }
+
+    private fun renderReceivedPacket(packet: MeshPacket, showToast: Boolean) {
+        bluetoothStatus.text = "Bluetooth: SOS received"
+        sosStatus.text = "🚨 SOS RECEIVED"
+
+        val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+
+        receivedMessage.text =
+            """
+            From: ${packet.originDeviceId}
+            SOS ID: ${packet.messageId}
+            Hops: ${packet.hopCount}
+            Time: $time
+            
+            ${packet.message}
+            """.trimIndent()
+
+        latestReceivedPacket = packet
+        viewSenderMapButton.visibility = View.VISIBLE
+
+        if (showToast) {
+            Toast.makeText(
+                this@MainActivity,
+                "🚨 SOS RECEIVED from ${packet.originDeviceId}",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    // =========================================================
+    // ON CREATE / START / STOP
+    // =========================================================
+
+    override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         createUI()
 
-        // -----------------------------------------------------
-        // CREATE GATEWAY UPLOADER
-        // -----------------------------------------------------
-        
-        gatewayUploader = GatewayUploader(this, object : GatewayUploader.Listener {
-            override fun onUploadStatusChanged(message: String) {
-                runOnUiThread {
-                    cloudStatus.text = message
-                }
-            }
-        })
-
-        // -----------------------------------------------------
-        // CREATE BLUETOOTH MANAGER
-        // -----------------------------------------------------
-
-        crisisBluetooth =
-            BluetoothManager(
-                this,
-
-                object : BluetoothManager.Listener {
-
-                    // =================================================
-                    // STATUS CHANGED
-                    // =================================================
-
-                    override fun onStatusChanged(
-                        status: String
-                    ) {
-
-                        LocationHub.updateMeshStatus(status)
-
-                        runOnUiThread {
-
-                            bluetoothStatus.text =
-                                "Bluetooth: $status"
-
-                            /*
-                             * The SOS characteristic has been discovered,
-                             * so the BLE connection is actually ready.
-                             */
-                            if (
-                                status.contains(
-                                    "CrisisMesh connection ready",
-                                    ignoreCase = true
-                                ) ||
-                                status.contains(
-                                    "CrisisMesh ready",
-                                    ignoreCase = true
-                                )
-                            ) {
-
-                                sendSosButton.isEnabled = true
-
-                                sosStatus.text =
-                                    "SOS ready — CrisisMesh peer connected"
-
-                                scanButton.text =
-                                    "CONNECTED TO CRISIS MESH PEER"
-                            }
-                        }
-                    }
-
-                    // =================================================
-                    // DEVICE FOUND
-                    // =================================================
-
-                    override fun onDeviceFound(
-                        deviceName: String
-                    ) {
-
-                        runOnUiThread {
-
-                            bluetoothStatus.text =
-                                "Bluetooth: Found $deviceName"
-
-                            scanButton.text =
-                                "DEVICE FOUND — CONNECTING..."
-
-                            sosStatus.text =
-                                "Connecting to $deviceName..."
-                        }
-                    }
-
-                    // =================================================
-                    // CONNECTED
-                    // =================================================
-
-                    override fun onConnected(
-                        deviceName: String
-                    ) {
-
-                        runOnUiThread {
-
-                            bluetoothStatus.text =
-                                "Bluetooth: Connected to $deviceName"
-
-                            sosStatus.text =
-                                "SOS ready — connected to $deviceName"
-
-                            sendSosButton.isEnabled =
-                                true
-
-                            scanButton.text =
-                                "CONNECTED TO CRISIS MESH PEER"
-
-                            Toast.makeText(
-                                this@MainActivity,
-                                "CrisisMesh peer connected",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        }
-                    }
-
-                    // =================================================
-                    // DISCONNECTED
-                    // =================================================
-
-                    override fun onDisconnected() {
-
-                        runOnUiThread {
-
-                            bluetoothStatus.text =
-                                "Bluetooth: Not connected"
-
-                            sosStatus.text =
-                                "SOS prepared — scan for a nearby device"
-
-                            /*
-                             * A CrisisMesh node is always allowed to
-                             * initiate a new SOS. It does not need an
-                             * existing outgoing BLE connection.
-                             */
-                            sendSosButton.isEnabled =
-                                true
-
-                            scanButton.text =
-                                "SCAN FOR NEARBY DEVICES"
-                        }
-                    }
-
-                    // =================================================
-                    // SOS RECEIVED
-                    // =================================================
-
-                    override fun onMessageReceived(
-                        packet: MeshPacket
-                    ) {
-
-                        runOnUiThread {
-
-                            bluetoothStatus.text =
-                                "Bluetooth: SOS received"
-
-                            sosStatus.text =
-                                "🚨 SOS RECEIVED"
-
-                            val time =
-                                SimpleDateFormat(
-                                    "HH:mm:ss",
-                                    Locale.getDefault()
-                                ).format(
-                                    Date()
-                                )
-
-                            receivedMessage.text =
-                                """
-                                From: ${packet.originDeviceId}
-                                SOS ID: ${packet.messageId}
-                                Hops: ${packet.hopCount}
-                                Time: $time
-                                
-                                ${packet.message}
-                                """.trimIndent()
-
-                            latestReceivedPacket = packet
-                            viewSenderMapButton.visibility = View.VISIBLE
-
-                            LocationHub.addSosPacket(packet)
-                            gatewayUploader.processPacket(packet)
-
-                            Toast.makeText(
-                                this@MainActivity,
-                                "🚨 SOS RECEIVED from ${packet.originDeviceId}",
-                                Toast.LENGTH_LONG
-                            ).show()
-                        }
-                    }
-
-                    // =================================================
-                    // ERROR
-                    // =================================================
-
-                    override fun onError(
-                        message: String
-                    ) {
-
-                        runOnUiThread {
-
-                            bluetoothStatus.text =
-                                "Bluetooth: $message"
-
-                            /*
-                             * Keep SEND SOS available even after a
-                             * connection failure. The next SOS attempt
-                             * will automatically search for a peer.
-                             */
-                            sendSosButton.isEnabled =
-                                true
-                        }
-                    }
-                }
-            )
-
-        // Start Bluetooth
+        // Start Bluetooth permissions flow & foreground mesh service
         requestBluetoothPermissions()
+    }
+
+    private fun bindMeshService() {
+        if (bindRequested) {
+            return
+        }
+        val intent = Intent(this, MeshForegroundService::class.java)
+        bindRequested = bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
+    }
+
+    private fun unbindMeshService() {
+        if (bindRequested || serviceBound) {
+            try {
+                meshService?.detachListeners()
+                unbindService(serviceConnection)
+            } catch (_: IllegalArgumentException) {
+            }
+            bindRequested = false
+            serviceBound = false
+            meshService = null
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        bindMeshService()
+    }
+
+    override fun onStop() {
+        unbindMeshService()
+        super.onStop()
     }
 
     // =========================================================
@@ -674,12 +623,12 @@ class MainActivity : AppCompatActivity() {
         val adapter =
             ArrayAdapter(
                 this,
-                R.layout.simple_spinner_item,
+                android.R.layout.simple_spinner_item,
                 predefinedMessages
             )
 
         adapter.setDropDownViewResource(
-            R.layout.simple_spinner_dropdown_item
+            android.R.layout.simple_spinner_dropdown_item
         )
 
         messageSpinner.adapter =
@@ -766,19 +715,19 @@ class MainActivity : AppCompatActivity() {
         scanButton.setTextColor(Color.WHITE)
 
         scanButton.setOnClickListener {
+            sendSosButton.isEnabled = true
 
-            /*
-             * Keep SEND SOS available. The BluetoothManager
-             * can queue an SOS and establish a connection
-             * automatically if needed.
-             */
-            sendSosButton.isEnabled =
-                true
+            val service = meshService
+            if (service == null) {
+                sosStatus.text = "Starting mesh service..."
+                startCrisisMesh()
+                return@setOnClickListener
+            }
 
             sosStatus.text =
                 "Searching for nearby CrisisMesh devices..."
 
-            crisisBluetooth.startScan()
+            service.startScan()
         }
 
         root.addView(scanButton)
@@ -1276,67 +1225,39 @@ class MainActivity : AppCompatActivity() {
 
     private fun sendSOS() {
         Log.d("MainActivity", "Send SOS button clicked")
-        val selectedMessage =
-            messageSpinner.selectedItem.toString()
+
+        val latitude = currentLatitude
+        val longitude = currentLongitude
+        if (latitude == null || longitude == null) {
+            Toast.makeText(this, "Acquire GPS location before sending SOS", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val service = meshService
+        if (service == null) {
+            Toast.makeText(this, "Mesh service starting — please try again", Toast.LENGTH_SHORT).show()
+            startCrisisMesh()
+            return
+        }
+
+        val selectedMessage = messageSpinner.selectedItem.toString()
 
         val emergencyPrefix =
             if (selectedMessage == "📝 Custom Message") {
                 customMessageInput.text.toString().ifBlank { "🚨 CUSTOM SOS" }
-            } else if (
-                selectedMessage ==
-                predefinedMessages[0]
-            ) {
+            } else if (selectedMessage == predefinedMessages[0]) {
                 "🚨 CRISIS MESH SOS"
             } else {
                 selectedMessage
             }
 
-        val time =
-            SimpleDateFormat(
-                "yyyy-MM-dd HH:mm:ss",
-                Locale.getDefault()
-            ).format(
-                Date()
-            )
+        val time = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date())
 
-        val latitude =
-            currentLatitude
-
-        val longitude =
-            currentLongitude
-
-        val latitudeText =
-            latitude?.let {
-
-                String.format(
-                    Locale.US,
-                    "%.6f",
-                    it
-                )
-
-            } ?: "UNAVAILABLE"
-
-        val longitudeText =
-            longitude?.let {
-
-                String.format(
-                    Locale.US,
-                    "%.6f",
-                    it
-                )
-
-            } ?: "UNAVAILABLE"
-
-        val accuracyText =
-            currentAccuracy?.let {
-
-                String.format(
-                    Locale.US,
-                    "%.1f m",
-                    it
-                )
-
-            } ?: "UNAVAILABLE"
+        val latitudeText = String.format(Locale.US, "%.6f", latitude)
+        val longitudeText = String.format(Locale.US, "%.6f", longitude)
+        val accuracyText = currentAccuracy?.let {
+            String.format(Locale.US, "%.1f m", it)
+        } ?: "UNAVAILABLE"
 
         val message =
             """
@@ -1357,73 +1278,50 @@ class MainActivity : AppCompatActivity() {
             Priority: HIGH
             """.trimIndent()
 
-        if (currentLatitude == null || currentLongitude == null) {
-            Toast.makeText(this, "Acquire GPS location before sending SOS", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        /*
-         * Keep the button enabled. BluetoothManager will
-         * reject a second simultaneous transmission if
-         * one is already in progress.
-         */
-        sendSosButton.isEnabled =
-            true
-
-        sosStatus.text =
-            "🚨 SOS TRANSMITTING..."
+        // Keep button enabled; BluetoothManager queues multiple SOS packets.
+        sendSosButton.isEnabled = true
+        sosStatus.text = "🚨 SOS QUEUED / TRANSMITTING..."
 
         val meshPacket = MeshPacket.create(message)
-        gatewayUploader.processPacket(meshPacket)
-
-        crisisBluetooth.sendSOS(
-            meshPacket
-        )
+        service.sendSOS(meshPacket)
     }
 
     // =========================================================
     // BLUETOOTH PERMISSIONS
     // =========================================================
 
+    private fun isPermissionGranted(permission: String): Boolean {
+        return ContextCompat.checkSelfPermission(
+            this,
+            permission
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
     private fun requestBluetoothPermissions() {
+        val permissions = mutableListOf<String>()
 
-        val permissions =
-            if (
-                Build.VERSION.SDK_INT >=
-                Build.VERSION_CODES.S
-            ) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            permissions.add(Manifest.permission.BLUETOOTH_SCAN)
+            permissions.add(Manifest.permission.BLUETOOTH_ADVERTISE)
+            permissions.add(Manifest.permission.BLUETOOTH_CONNECT)
+        } else {
+            permissions.add(Manifest.permission.BLUETOOTH)
+            permissions.add(Manifest.permission.BLUETOOTH_ADMIN)
+            // Required on Android 10-11 to receive BLE scan results.
+            permissions.add(Manifest.permission.ACCESS_FINE_LOCATION)
+            permissions.add(Manifest.permission.ACCESS_COARSE_LOCATION)
+        }
 
-                arrayOf(
-                    Manifest.permission.BLUETOOTH_SCAN,
-                    Manifest.permission.BLUETOOTH_ADVERTISE,
-                    Manifest.permission.BLUETOOTH_CONNECT
-                )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            // Optional notification permission for the foreground mesh status notification.
+            permissions.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
 
-            } else {
-
-                arrayOf(
-                    Manifest.permission.BLUETOOTH,
-                    Manifest.permission.BLUETOOTH_ADMIN
-                )
-            }
-
-        val missing =
-            permissions.filter {
-
-                ContextCompat.checkSelfPermission(
-                    this,
-                    it
-                ) != PackageManager.PERMISSION_GRANTED
-            }
+        val missing = permissions.filter { !isPermissionGranted(it) }
 
         if (missing.isNotEmpty()) {
-
-            bluetoothPermissionLauncher.launch(
-                missing.toTypedArray()
-            )
-
+            bluetoothPermissionLauncher.launch(missing.toTypedArray())
         } else {
-
             startCrisisMesh()
         }
     }
@@ -1433,32 +1331,28 @@ class MainActivity : AppCompatActivity() {
     // =========================================================
 
     private fun startCrisisMesh() {
-
         if (!isBluetoothEnabled()) {
-
-            val intent =
-                Intent(
-                    BluetoothAdapter.ACTION_REQUEST_ENABLE
-                )
-
-            bluetoothEnableLauncher.launch(
-                intent
-            )
-
+            val intent = Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)
+            bluetoothEnableLauncher.launch(intent)
             return
         }
 
-        crisisBluetooth.start()
+        val serviceIntent = Intent(this, MeshForegroundService::class.java).apply {
+            action = MeshForegroundService.ACTION_START
+        }
 
-        /*
-         * Every CrisisMesh phone can both send and receive.
-         * SEND SOS does not require a pre-existing connection.
-         */
-        sendSosButton.isEnabled =
-            true
+        try {
+            ContextCompat.startForegroundService(this, serviceIntent)
+        } catch (error: Exception) {
+            Log.e("MainActivity", "Failed to start MeshForegroundService: ${error.message}")
+            bluetoothStatus.text = "Bluetooth: Unable to start mesh service"
+            return
+        }
 
-        sosStatus.text =
-            "SOS ready — press SEND SOS"
+        bindMeshService()
+
+        sendSosButton.isEnabled = true
+        sosStatus.text = "SOS ready — press SEND SOS"
     }
 
     // =========================================================
@@ -1466,12 +1360,8 @@ class MainActivity : AppCompatActivity() {
     // =========================================================
 
     private fun isBluetoothEnabled(): Boolean {
-
         val manager =
-            getSystemService(
-                BLUETOOTH_SERVICE
-            ) as AndroidBluetoothManager
-
+            getSystemService(BLUETOOTH_SERVICE) as AndroidBluetoothManager
         return manager.adapter?.isEnabled == true
     }
 
@@ -1483,16 +1373,12 @@ class MainActivity : AppCompatActivity() {
         parent: LinearLayout,
         height: Int = 16
     ) {
-
-        val space =
-            Space(this)
-
+        val space = Space(this)
         space.layoutParams =
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 height
             )
-
         parent.addView(space)
     }
 
@@ -1501,14 +1387,10 @@ class MainActivity : AppCompatActivity() {
     // =========================================================
 
     override fun onDestroy() {
-
-        if (
-            ::crisisBluetooth.isInitialized
-        ) {
-
-            crisisBluetooth.stop()
-        }
-
+        // MeshForegroundService intentionally stays running in the background
+        // so advertising and multi-hop relaying continue. Use the notification's
+        // "Stop" action to shut down the mesh node.
+        unbindMeshService()
         super.onDestroy()
     }
 }
