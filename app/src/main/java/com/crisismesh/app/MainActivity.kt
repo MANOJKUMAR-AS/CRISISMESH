@@ -8,15 +8,23 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.location.Location
 import android.location.LocationManager
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.provider.Settings
+import android.text.TextUtils
 import android.util.Log
+import android.util.TypedValue
+import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
@@ -32,6 +40,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -41,6 +50,37 @@ class MainActivity : AppCompatActivity() {
     private var meshService: MeshForegroundService? = null
     private var serviceBound = false
     private var bindRequested = false
+
+    // =========================================================
+    // UI THEME PALETTE
+    // =========================================================
+
+    private companion object {
+        const val COLOR_BG = "#090B10"
+        const val COLOR_CARD = "#121620"
+        const val COLOR_CARD_BORDER = "#232A38"
+        const val COLOR_SURFACE = "#0D1119"
+        const val COLOR_CONTROL = "#1A202E"
+        const val COLOR_CONTROL_BORDER = "#2D374D"
+        const val COLOR_DIVIDER = "#1E2533"
+
+        const val COLOR_TEXT_PRIMARY = "#F8FAFC"
+        const val COLOR_TEXT_SECONDARY = "#94A3B8"
+        const val COLOR_TEXT_MUTED = "#64748B"
+
+        const val COLOR_GREEN = "#22C55E"
+        const val COLOR_GREEN_BG = "#132A1E"
+        const val COLOR_GREEN_BORDER = "#1F5135"
+
+        const val COLOR_CYAN = "#38BDF8"
+        const val COLOR_AMBER = "#F59E0B"
+
+        const val COLOR_RED_TOP = "#EF4444"
+        const val COLOR_RED_BOTTOM = "#B91C1C"
+        const val COLOR_RED_BG = "#2A1215"
+        const val COLOR_RED_BORDER = "#7F1D1D"
+        const val COLOR_RIPPLE_LIGHT = "#33FFFFFF"
+    }
 
     // =========================================================
     // UI COMPONENTS
@@ -58,6 +98,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var scanButton: Button
     private lateinit var viewMapButton: Button
     private lateinit var viewSenderMapButton: Button
+
+    // Purely visual status accent views
+    private lateinit var bleDot: View
+    private lateinit var cloudDot: View
+    private lateinit var gpsBadge: TextView
+    private lateinit var sosStatusDot: View
+    private lateinit var receivedCard: LinearLayout
+    private lateinit var receivedBadge: TextView
 
     // =========================================================
     // LOCATION DATA
@@ -111,6 +159,7 @@ class MainActivity : AppCompatActivity() {
 
                 bluetoothStatus.text =
                     "Bluetooth: Nearby device permission required"
+                setDotColor(bleDot, COLOR_AMBER)
 
                 Toast.makeText(
                     this,
@@ -147,6 +196,7 @@ class MainActivity : AppCompatActivity() {
 
                 locationStatus.text =
                     "Location permission denied"
+                updateGpsBadge("DENIED", COLOR_RED_TOP, COLOR_RED_BG, COLOR_RED_BORDER)
 
                 Toast.makeText(
                     this,
@@ -173,6 +223,7 @@ class MainActivity : AppCompatActivity() {
 
                 bluetoothStatus.text =
                     "Bluetooth: OFF"
+                setDotColor(bleDot, COLOR_RED_TOP)
             }
         }
 
@@ -184,6 +235,16 @@ class MainActivity : AppCompatActivity() {
         override fun onUploadStatusChanged(message: String) {
             runOnUiThread {
                 cloudStatus.text = message
+                val color = when {
+                    message.contains("upload", ignoreCase = true) ||
+                        message.contains("sent", ignoreCase = true) ||
+                        message.contains("success", ignoreCase = true) ||
+                        message.contains("online", ignoreCase = true) -> COLOR_GREEN
+                    message.contains("fail", ignoreCase = true) ||
+                        message.contains("error", ignoreCase = true) -> COLOR_RED_TOP
+                    else -> COLOR_AMBER
+                }
+                setDotColor(cloudDot, color)
             }
         }
     }
@@ -193,6 +254,7 @@ class MainActivity : AppCompatActivity() {
         override fun onStatusChanged(status: String) {
             runOnUiThread {
                 bluetoothStatus.text = "Bluetooth: $status"
+                applyBleStatusVisual(status)
 
                 if (
                     status.contains("CrisisMesh connection ready", ignoreCase = true) ||
@@ -200,7 +262,9 @@ class MainActivity : AppCompatActivity() {
                 ) {
                     sendSosButton.isEnabled = true
                     sosStatus.text = "SOS ready — CrisisMesh peer connected"
+                    setDotColor(sosStatusDot, COLOR_GREEN)
                     scanButton.text = "CONNECTED TO CRISIS MESH PEER"
+                    styleScanButton(connected = true)
                 }
             }
         }
@@ -208,17 +272,23 @@ class MainActivity : AppCompatActivity() {
         override fun onDeviceFound(deviceName: String) {
             runOnUiThread {
                 bluetoothStatus.text = "Bluetooth: Found $deviceName"
+                setDotColor(bleDot, COLOR_CYAN)
                 scanButton.text = "DEVICE FOUND — CONNECTING..."
+                styleScanButton(connected = false)
                 sosStatus.text = "Connecting to $deviceName..."
+                setDotColor(sosStatusDot, COLOR_CYAN)
             }
         }
 
         override fun onConnected(deviceName: String) {
             runOnUiThread {
                 bluetoothStatus.text = "Bluetooth: Connected to $deviceName"
+                setDotColor(bleDot, COLOR_GREEN)
                 sosStatus.text = "SOS ready — connected to $deviceName"
+                setDotColor(sosStatusDot, COLOR_GREEN)
                 sendSosButton.isEnabled = true
                 scanButton.text = "CONNECTED TO CRISIS MESH PEER"
+                styleScanButton(connected = true)
 
                 Toast.makeText(
                     this@MainActivity,
@@ -231,9 +301,12 @@ class MainActivity : AppCompatActivity() {
         override fun onDisconnected() {
             runOnUiThread {
                 bluetoothStatus.text = "Bluetooth: Not connected"
+                setDotColor(bleDot, COLOR_AMBER)
                 sosStatus.text = "SOS prepared — scan for a nearby device"
+                setDotColor(sosStatusDot, COLOR_AMBER)
                 sendSosButton.isEnabled = true
                 scanButton.text = "SCAN FOR NEARBY DEVICES"
+                styleScanButton(connected = false)
             }
         }
 
@@ -246,6 +319,7 @@ class MainActivity : AppCompatActivity() {
         override fun onError(message: String) {
             runOnUiThread {
                 bluetoothStatus.text = "Bluetooth: $message"
+                setDotColor(bleDot, COLOR_RED_TOP)
                 sendSosButton.isEnabled = true
             }
         }
@@ -259,6 +333,7 @@ class MainActivity : AppCompatActivity() {
             service.attachListeners(bluetoothListener, uploadListener)
 
             bluetoothStatus.text = "Bluetooth: ${service.latestStatus}"
+            applyBleStatusVisual(service.latestStatus)
             cloudStatus.text = service.latestCloudStatus
             service.latestReceivedPacket?.let { packet ->
                 renderReceivedPacket(packet, showToast = false)
@@ -273,7 +348,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderReceivedPacket(packet: MeshPacket, showToast: Boolean) {
         bluetoothStatus.text = "Bluetooth: SOS received"
+        setDotColor(bleDot, COLOR_RED_TOP)
         sosStatus.text = "🚨 SOS RECEIVED"
+        setDotColor(sosStatusDot, COLOR_RED_TOP)
 
         val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
 
@@ -286,6 +363,12 @@ class MainActivity : AppCompatActivity() {
             
             ${packet.message}
             """.trimIndent()
+
+        receivedMessage.setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+        receivedCard.background = roundedRect(COLOR_CARD, 16, COLOR_RED_TOP, 1.5f)
+        receivedBadge.text = "ALERT"
+        receivedBadge.setTextColor(Color.parseColor(COLOR_RED_TOP))
+        receivedBadge.background = roundedRect(COLOR_RED_BG, 20, COLOR_RED_BORDER, 1f)
 
         latestReceivedPacket = packet
         viewSenderMapButton.visibility = View.VISIBLE
@@ -305,6 +388,11 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
 
         createUI()
 
@@ -348,313 +436,323 @@ class MainActivity : AppCompatActivity() {
     // =========================================================
 
     private fun createUI() {
+        val scrollView = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor(COLOR_BG))
+            isFillViewport = true
+            isVerticalScrollBarEnabled = false
+        }
 
-        val scrollView =
-            ScrollView(this)
-
-        val root =
-            LinearLayout(this)
-
-        root.orientation =
-            LinearLayout.VERTICAL
-
-        root.setPadding(
-            32,
-            24,
-            32,
-            40
-        )
-
-        root.setBackgroundColor(
-            Color.parseColor("#0B0B0B")
-        )
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor(COLOR_BG))
+            setPadding(dp(16), dp(14), dp(16), dp(28))
+        }
 
         ViewCompat.setOnApplyWindowInsetsListener(root) { view, windowInsets ->
             val insets = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars())
-            view.setPadding(insets.left + 32, insets.top + 24, insets.right + 32, insets.bottom + 40)
+            view.setPadding(
+                insets.left + dp(16),
+                insets.top + dp(14),
+                insets.right + dp(16),
+                insets.bottom + dp(28)
+            )
             windowInsets
         }
 
         // =====================================================
-        // TITLE
+        // HEADER
         // =====================================================
 
-        val title =
-            TextView(this)
-
-        title.text =
-            "CRISIS MESH"
-
-        title.textSize =
-            32f
-
-        title.setTextColor(
-            android.graphics.Color.WHITE
-        )
-
-        title.setTypeface(
-            null,
-            android.graphics.Typeface.BOLD
-        )
-
-        root.addView(title)
-
-        // =====================================================
-        // SUBTITLE
-        // =====================================================
-
-        val subtitle =
-            TextView(this)
-
-        subtitle.text =
-            "Offline Emergency Communication"
-
-        subtitle.textSize =
-            18f
-
-        subtitle.setTextColor(
-            android.graphics.Color.LTGRAY
-        )
-
-        root.addView(subtitle)
-
-        addSpace(
-            root,
-            25
-        )
-
-        // =====================================================
-        // NETWORK STATUS
-        // =====================================================
-
-        val networkTitle =
-            TextView(this)
-
-        networkTitle.text =
-            "NETWORK STATUS"
-
-        networkTitle.textSize =
-            16f
-
-        networkTitle.setTextColor(
-            android.graphics.Color.LTGRAY
-        )
-
-        root.addView(networkTitle)
-
-        val networkStatus =
-            TextView(this)
-
-        networkStatus.text =
-            "●  Offline Mesh Mode"
-
-        networkStatus.textSize =
-            20f
-
-        networkStatus.setTextColor(
-            android.graphics.Color.rgb(
-                70,
-                200,
-                90
-            )
-        )
-
-        root.addView(networkStatus)
-
-        // =====================================================
-        // CLOUD STATUS
-        // =====================================================
-
-        cloudStatus =
-            TextView(this)
-
-        cloudStatus.text =
-            "☁️ Server: Waiting..."
-
-        cloudStatus.textSize =
-            18f
-
-        cloudStatus.setTextColor(
-            Color.WHITE
-        )
-
-        root.addView(cloudStatus)
-
-        // =====================================================
-        // BLUETOOTH
-        // =====================================================
-
-        bluetoothStatus =
-            TextView(this)
-
-        bluetoothStatus.text =
-            "Bluetooth: Starting..."
-
-        bluetoothStatus.textSize =
-            18f
-
-        bluetoothStatus.setTextColor(
-            android.graphics.Color.WHITE
-        )
-
-        root.addView(bluetoothStatus)
-
-        addSpace(
-            root,
-            25
-        )
-
-        // =====================================================
-        // LOCATION
-        // =====================================================
-
-        val locationTitle =
-            TextView(this)
-
-        locationTitle.text =
-            "YOUR LOCATION"
-
-        locationTitle.textSize =
-            16f
-
-        locationTitle.setTextColor(
-            android.graphics.Color.LTGRAY
-        )
-
-        root.addView(locationTitle)
-
-        locationStatus =
-            TextView(this)
-
-        locationStatus.text =
-            "Location not acquired"
-
-        locationStatus.textSize =
-            18f
-
-        locationStatus.setTextColor(
-            android.graphics.Color.WHITE
-        )
-
-        root.addView(locationStatus)
-
-        val locationButton =
-            Button(this)
-
-        locationButton.text =
-            "GET LOCATION"
-
-        locationButton.setBackgroundColor(Color.parseColor("#262626"))
-        locationButton.setTextColor(Color.WHITE)
-
-        locationButton.setOnClickListener {
-
-            requestLocationPermission()
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = matchWrapParams()
         }
 
-        root.addView(locationButton)
+        val brandStack = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
 
-        addSpace(
-            root,
-            20
-        )
+        val title = TextView(this).apply {
+            text = "CRISIS MESH"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 26f)
+            setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+            typeface = Typeface.create("sans-serif-black", Typeface.BOLD)
+            letterSpacing = 0.06f
+        }
+        brandStack.addView(title)
 
-        // =====================================================
-        // EMERGENCY
-        // =====================================================
+        val subtitle = TextView(this).apply {
+            text = "Offline Emergency Communication"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+        }
+        brandStack.addView(subtitle)
 
-        val emergencyTitle =
-            TextView(this)
+        headerRow.addView(brandStack)
 
-        emergencyTitle.text =
-            "EMERGENCY"
+        val modePill = TextView(this).apply {
+            text = "● OFFLINE MESH"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            typeface = Typeface.DEFAULT_BOLD
+            letterSpacing = 0.06f
+            setTextColor(Color.parseColor(COLOR_GREEN))
+            background = roundedRect(COLOR_GREEN_BG, 20, COLOR_GREEN_BORDER, 1f)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+        }
+        headerRow.addView(modePill)
 
-        emergencyTitle.textSize =
-            16f
-
-        emergencyTitle.setTextColor(
-            android.graphics.Color.LTGRAY
-        )
-
-        root.addView(emergencyTitle)
-
-        sosStatus =
-            TextView(this)
-
-        sosStatus.text =
-            "SOS prepared — scan for a nearby device"
-
-        sosStatus.textSize =
-            18f
-
-        sosStatus.setTextColor(
-            android.graphics.Color.WHITE
-        )
-
-        root.addView(sosStatus)
-
-        addSpace(
-            root,
-            12
-        )
+        root.addView(headerRow)
+        addSpace(root, 18)
 
         // =====================================================
-        // PREDEFINED MESSAGES
+        // SYSTEM STATUS CARD
         // =====================================================
 
-        val spinnerTitle =
-            TextView(this)
+        val statusCard = createCard()
+        statusCard.addView(sectionHeader("NETWORK STATUS"))
+        addSpace(statusCard, 12)
 
-        spinnerTitle.text =
-            "SELECT MESSAGE"
-
-        spinnerTitle.textSize =
-            14f
-
-        spinnerTitle.setTextColor(
-            Color.LTGRAY
-        )
-
-        root.addView(spinnerTitle)
-
-        messageSpinner =
-            Spinner(this)
-
-        val adapter =
-            ArrayAdapter(
-                this,
-                android.R.layout.simple_spinner_item,
-                predefinedMessages
+        val networkStatus = TextView(this).apply {
+            text = "Offline Mesh Mode"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor(COLOR_GREEN))
+        }
+        statusCard.addView(
+            createStatusRow(
+                label = "MODE",
+                dot = createDot(COLOR_GREEN),
+                valueView = networkStatus
             )
-
-        adapter.setDropDownViewResource(
-            android.R.layout.simple_spinner_dropdown_item
         )
 
-        messageSpinner.adapter =
-            adapter
+        addDivider(statusCard)
 
-        messageSpinner.setBackgroundColor(
-            Color.WHITE
+        cloudDot = createDot(COLOR_AMBER)
+        cloudStatus = TextView(this).apply {
+            text = "☁️ Server: Waiting..."
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+        }
+        statusCard.addView(
+            createStatusRow(
+                label = "CLOUD",
+                dot = cloudDot,
+                valueView = cloudStatus
+            )
         )
 
-        root.addView(messageSpinner)
+        addDivider(statusCard)
 
-        addSpace(
-            root,
-            12
+        bleDot = createDot(COLOR_CYAN)
+        bluetoothStatus = TextView(this).apply {
+            text = "Bluetooth: Starting..."
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+        }
+        statusCard.addView(
+            createStatusRow(
+                label = "BLE",
+                dot = bleDot,
+                valueView = bluetoothStatus
+            )
         )
+
+        root.addView(statusCard)
+        addSpace(root, 14)
 
         // =====================================================
-        // CUSTOM MESSAGE INPUT
+        // LOCATION CARD
         // =====================================================
 
-        customMessageInput = EditText(this)
-        customMessageInput.hint = "Type your custom message here..."
-        customMessageInput.setTextColor(Color.WHITE)
-        customMessageInput.setHintTextColor(Color.GRAY)
-        customMessageInput.visibility = View.GONE
-        root.addView(customMessageInput)
+        val locationCard = createCard()
+
+        val locationHeaderRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = matchWrapParams()
+        }
+
+        val locationHeaderLabel = sectionHeader("YOUR LOCATION").apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        locationHeaderRow.addView(locationHeaderLabel)
+
+        gpsBadge = TextView(this).apply {
+            text = "NO FIX"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            typeface = Typeface.DEFAULT_BOLD
+            letterSpacing = 0.06f
+            setTextColor(Color.parseColor(COLOR_AMBER))
+            background = roundedRect("#261D0D", 20, "#5B4318", 1f)
+            setPadding(dp(9), dp(4), dp(9), dp(4))
+        }
+        locationHeaderRow.addView(gpsBadge)
+
+        locationCard.addView(locationHeaderRow)
+        addSpace(locationCard, 12)
+
+        val locationBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedRect(COLOR_SURFACE, 12, COLOR_DIVIDER, 1f)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            layoutParams = matchWrapParams()
+        }
+
+        locationStatus = TextView(this).apply {
+            text = "Location not acquired"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+            typeface = Typeface.MONOSPACE
+            setLineSpacing(dp(3).toFloat(), 1f)
+        }
+        locationBox.addView(locationStatus)
+        locationCard.addView(locationBox)
+
+        addSpace(locationCard, 12)
+
+        val locationButton = createSecondaryButton("◎   GET LOCATION").apply {
+            setOnClickListener {
+                requestLocationPermission()
+            }
+        }
+        locationCard.addView(locationButton)
+
+        root.addView(locationCard)
+        addSpace(root, 14)
+
+        // =====================================================
+        // EMERGENCY SOS CARD
+        // =====================================================
+
+        val emergencyCard = createCard()
+        emergencyCard.addView(sectionHeader("EMERGENCY DISPATCH"))
+        addSpace(emergencyCard, 10)
+
+        // Status pill container
+        val sosStatusRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedRect(COLOR_SURFACE, 12, COLOR_DIVIDER, 1f)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = matchWrapParams()
+        }
+
+        sosStatusDot = createDot(COLOR_AMBER)
+        sosStatusRow.addView(
+            sosStatusDot,
+            LinearLayout.LayoutParams(dp(8), dp(8)).apply {
+                marginEnd = dp(10)
+            }
+        )
+
+        sosStatus = TextView(this).apply {
+            text = "SOS prepared — scan for a nearby device"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        sosStatusRow.addView(sosStatus)
+        emergencyCard.addView(sosStatusRow)
+
+        addSpace(emergencyCard, 14)
+
+        val spinnerLabel = TextView(this).apply {
+            text = "SELECT MESSAGE"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.DEFAULT_BOLD
+            letterSpacing = 0.08f
+            setTextColor(Color.parseColor(COLOR_TEXT_MUTED))
+        }
+        emergencyCard.addView(spinnerLabel)
+        addSpace(emergencyCard, 6)
+
+        // Styled dark spinner container with subtle chevron
+        val spinnerWrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedRect(COLOR_CONTROL, 12, COLOR_CONTROL_BORDER, 1f)
+            setPadding(dp(4), 0, dp(12), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(50)
+            )
+        }
+
+        messageSpinner = Spinner(this).apply {
+            background = null
+            setPopupBackgroundDrawable(roundedRect(COLOR_CARD, 12, COLOR_CONTROL_BORDER, 1f))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+        }
+
+        val adapter = object : ArrayAdapter<String>(
+            this,
+            android.R.layout.simple_spinner_item,
+            predefinedMessages
+        ) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val view = (convertView as? TextView) ?: TextView(context)
+                view.text = getItem(position)
+                view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                view.setTextColor(
+                    Color.parseColor(
+                        if (position == 0) COLOR_TEXT_SECONDARY else COLOR_TEXT_PRIMARY
+                    )
+                )
+                view.gravity = Gravity.CENTER_VERTICAL
+                view.maxLines = 1
+                view.ellipsize = TextUtils.TruncateAt.END
+                view.setPadding(dp(12), dp(12), dp(6), dp(12))
+                return view
+            }
+
+            override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val view = (convertView as? TextView) ?: TextView(context)
+                view.text = getItem(position)
+                view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                view.setTextColor(
+                    Color.parseColor(
+                        if (position == 0) COLOR_TEXT_MUTED else COLOR_TEXT_PRIMARY
+                    )
+                )
+                view.setBackgroundColor(Color.TRANSPARENT)
+                view.setPadding(dp(16), dp(13), dp(16), dp(13))
+                return view
+            }
+        }
+        messageSpinner.adapter = adapter
+        spinnerWrapper.addView(messageSpinner)
+
+        val chevron = TextView(this).apply {
+            text = "▾"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+        }
+        spinnerWrapper.addView(chevron)
+        emergencyCard.addView(spinnerWrapper)
+
+        // Custom message input
+        customMessageInput = EditText(this).apply {
+            hint = "Type your custom message here..."
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+            setHintTextColor(Color.parseColor(COLOR_TEXT_MUTED))
+            background = roundedRect(COLOR_SURFACE, 12, COLOR_CONTROL_BORDER, 1f)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            minLines = 2
+            maxLines = 4
+            gravity = Gravity.TOP or Gravity.START
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(10)
+            }
+        }
+        emergencyCard.addView(customMessageInput)
 
         messageSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
@@ -668,186 +766,381 @@ class MainActivity : AppCompatActivity() {
             override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
 
-        addSpace(
-            root,
-            12
-        )
+        addSpace(emergencyCard, 16)
 
-        // =====================================================
-        // SEND SOS
-        // =====================================================
-
-        sendSosButton =
-            Button(this)
-
-        sendSosButton.text =
-            "SEND SOS"
-
-        sendSosButton.isEnabled =
-            true
-
-        sendSosButton.setBackgroundColor(Color.parseColor("#DC2626"))
-        sendSosButton.setTextColor(Color.WHITE)
-
-        sendSosButton.setOnClickListener {
-
-            sendSOS()
-        }
-
-        root.addView(sendSosButton)
-
-        addSpace(
-            root,
-            8
-        )
-
-        // =====================================================
-        // SCAN
-        // =====================================================
-
-        scanButton =
-            Button(this)
-
-        scanButton.text =
-            "SCAN PEERS"
-
-        scanButton.setBackgroundColor(Color.parseColor("#262626"))
-        scanButton.setTextColor(Color.WHITE)
-
-        scanButton.setOnClickListener {
-            sendSosButton.isEnabled = true
-
-            val service = meshService
-            if (service == null) {
-                sosStatus.text = "Starting mesh service..."
-                startCrisisMesh()
-                return@setOnClickListener
+        // Hero SEND SOS Button
+        sendSosButton = Button(this).apply {
+            text = "🚨   SEND SOS"
+            isEnabled = true
+            isAllCaps = false
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            typeface = Typeface.create("sans-serif-black", Typeface.BOLD)
+            letterSpacing = 0.06f
+            setTextColor(Color.WHITE)
+            elevation = dp(4).toFloat()
+            stateListAnimator = null
+            background = createGradientRippleButton(COLOR_RED_TOP, COLOR_RED_BOTTOM, 14)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(58)
+            )
+            setOnClickListener {
+                sendSOS()
             }
+        }
+        emergencyCard.addView(sendSosButton)
 
-            sosStatus.text =
-                "Searching for nearby CrisisMesh devices..."
+        addSpace(emergencyCard, 10)
 
-            service.startScan()
+        // Side-by-side secondary action row: SCAN PEERS | OFFLINE MAP
+        val actionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = matchWrapParams()
         }
 
-        root.addView(scanButton)
+        scanButton = createSecondaryButton("SCAN PEERS").apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            layoutParams = LinearLayout.LayoutParams(0, dp(48), 1f).apply {
+                marginEnd = dp(6)
+            }
+            setOnClickListener {
+                sendSosButton.isEnabled = true
 
-        addSpace(
-            root,
-            12
-        )
-
-        // =====================================================
-        // VIEW MAP
-        // =====================================================
-
-        viewMapButton =
-            Button(this)
-
-        viewMapButton.text =
-            "OFFLINE MAP"
-
-        viewMapButton.setBackgroundColor(Color.parseColor("#262626"))
-        viewMapButton.setTextColor(Color.WHITE)
-
-        viewMapButton.setOnClickListener {
-
-            val intent =
-                Intent(
-                    this,
-                    OfflineMapActivity::class.java
-                )
-
-            startActivity(intent)
-        }
-
-        root.addView(viewMapButton)
-
-        addSpace(
-            root,
-            25
-        )
-
-        // =====================================================
-        // LAST RECEIVED EMERGENCY
-        // =====================================================
-
-        val receivedTitle =
-            TextView(this)
-
-        receivedTitle.text =
-            "LAST RECEIVED EMERGENCY"
-
-        receivedTitle.textSize =
-            14f
-
-        receivedTitle.setTextColor(
-            Color.parseColor("#A3A3A3")
-        )
-
-        root.addView(receivedTitle)
-
-        addSpace(
-            root,
-            8
-        )
-
-        receivedMessage =
-            TextView(this)
-
-        receivedMessage.text =
-            "No SOS messages received yet."
-
-        receivedMessage.textSize =
-            15f
-
-        receivedMessage.setTextColor(
-            android.graphics.Color.WHITE
-        )
-
-        receivedMessage.setPadding(
-            20,
-            20,
-            20,
-            20
-        )
-
-        receivedMessage.setBackgroundColor(
-            Color.parseColor("#141414")
-        )
-
-        root.addView(receivedMessage)
-
-        addSpace(root, 10)
-
-        viewSenderMapButton = Button(this)
-        viewSenderMapButton.text = "VIEW SENDER LOCATION ON MAP"
-        viewSenderMapButton.setBackgroundColor(Color.parseColor("#262626"))
-        viewSenderMapButton.setTextColor(Color.WHITE)
-        viewSenderMapButton.visibility = View.GONE
-        viewSenderMapButton.setOnClickListener {
-            val pkt = latestReceivedPacket
-            if (pkt != null) {
-                val loc = MeshLocationUtils.extractLocation(pkt.message)
-                val intent = Intent(this, OfflineMapActivity::class.java)
-                if (loc != null) {
-                    intent.putExtra("EXTRA_LAT", loc.latitude)
-                    intent.putExtra("EXTRA_LON", loc.longitude)
+                val service = meshService
+                if (service == null) {
+                    sosStatus.text = "Starting mesh service..."
+                    setDotColor(sosStatusDot, COLOR_AMBER)
+                    startCrisisMesh()
+                    return@setOnClickListener
                 }
-                startActivity(intent)
-            } else {
-                Toast.makeText(this, "No SOS message received yet", Toast.LENGTH_SHORT).show()
+
+                sosStatus.text = "Searching for nearby CrisisMesh devices..."
+                setDotColor(sosStatusDot, COLOR_CYAN)
+                service.startScan()
             }
         }
-        root.addView(viewSenderMapButton)
+        actionRow.addView(scanButton)
+
+        viewMapButton = createSecondaryButton("OFFLINE MAP").apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            layoutParams = LinearLayout.LayoutParams(0, dp(48), 1f).apply {
+                marginStart = dp(6)
+            }
+            setOnClickListener {
+                val intent = Intent(this@MainActivity, OfflineMapActivity::class.java)
+                startActivity(intent)
+            }
+        }
+        actionRow.addView(viewMapButton)
+
+        emergencyCard.addView(actionRow)
+        root.addView(emergencyCard)
+
+        addSpace(root, 14)
 
         // =====================================================
-        // SET CONTENT
+        // LAST RECEIVED EMERGENCY CARD
         // =====================================================
+
+        receivedCard = createCard()
+
+        val receivedHeaderRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = matchWrapParams()
+        }
+
+        val receivedTitle = sectionHeader("LAST RECEIVED EMERGENCY").apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        receivedHeaderRow.addView(receivedTitle)
+
+        receivedBadge = TextView(this).apply {
+            text = "STANDBY"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            typeface = Typeface.DEFAULT_BOLD
+            letterSpacing = 0.06f
+            setTextColor(Color.parseColor(COLOR_TEXT_MUTED))
+            background = roundedRect(COLOR_CONTROL, 20, COLOR_CONTROL_BORDER, 1f)
+            setPadding(dp(9), dp(4), dp(9), dp(4))
+        }
+        receivedHeaderRow.addView(receivedBadge)
+
+        receivedCard.addView(receivedHeaderRow)
+        addSpace(receivedCard, 12)
+
+        receivedMessage = TextView(this).apply {
+            text = "No SOS messages received yet."
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+            setLineSpacing(dp(3).toFloat(), 1f)
+            background = roundedRect(COLOR_SURFACE, 12, COLOR_DIVIDER, 1f)
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            layoutParams = matchWrapParams()
+        }
+        receivedCard.addView(receivedMessage)
+
+        viewSenderMapButton = Button(this).apply {
+            text = "📍   VIEW SENDER LOCATION ON MAP"
+            isAllCaps = false
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.DEFAULT_BOLD
+            letterSpacing = 0.03f
+            setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+            stateListAnimator = null
+            background = createRippleButton(COLOR_RED_BG, COLOR_RED_BORDER, 12)
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(46)
+            ).apply {
+                topMargin = dp(12)
+            }
+            setOnClickListener {
+                val pkt = latestReceivedPacket
+                if (pkt != null) {
+                    val loc = MeshLocationUtils.extractLocation(pkt.message)
+                    val intent = Intent(this@MainActivity, OfflineMapActivity::class.java)
+                    if (loc != null) {
+                        intent.putExtra("EXTRA_LAT", loc.latitude)
+                        intent.putExtra("EXTRA_LON", loc.longitude)
+                    }
+                    startActivity(intent)
+                } else {
+                    Toast.makeText(this@MainActivity, "No SOS message received yet", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        receivedCard.addView(viewSenderMapButton)
+
+        root.addView(receivedCard)
+        addSpace(root, 18)
+
+        // Subtle footer caption
+        val footer = TextView(this).apply {
+            text = "Store • Carry • Forward  —  BLE Peer Mesh"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextColor(Color.parseColor(COLOR_TEXT_MUTED))
+            gravity = Gravity.CENTER
+            layoutParams = matchWrapParams()
+        }
+        root.addView(footer)
 
         scrollView.addView(root)
-
         setContentView(scrollView)
+    }
+
+    // =========================================================
+    // UI HELPERS (PURELY VISUAL)
+    // =========================================================
+
+    private fun dp(value: Int): Int {
+        return TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            value.toFloat(),
+            resources.displayMetrics
+        ).toInt()
+    }
+
+    private fun matchWrapParams(): LinearLayout.LayoutParams {
+        return LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+    }
+
+    private fun createCard(): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedRect(COLOR_CARD, 16, COLOR_CARD_BORDER, 1f)
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            layoutParams = matchWrapParams()
+        }
+    }
+
+    private fun sectionHeader(text: String): TextView {
+        return TextView(this).apply {
+            this.text = text
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.DEFAULT_BOLD
+            letterSpacing = 0.1f
+            setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+        }
+    }
+
+    private fun createDot(colorHex: String): View {
+        return View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor(colorHex))
+            }
+        }
+    }
+
+    private fun setDotColor(dot: View, colorHex: String) {
+        if (!::bleDot.isInitialized) return
+        dot.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.parseColor(colorHex))
+        }
+    }
+
+    private fun createStatusRow(label: String, dot: View, valueView: TextView): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = matchWrapParams()
+            setPadding(0, dp(2), 0, dp(2))
+
+            addView(
+                dot,
+                LinearLayout.LayoutParams(dp(8), dp(8)).apply {
+                    marginEnd = dp(10)
+                }
+            )
+
+            addView(
+                TextView(this@MainActivity).apply {
+                    text = label
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                    typeface = Typeface.DEFAULT_BOLD
+                    letterSpacing = 0.06f
+                    setTextColor(Color.parseColor(COLOR_TEXT_MUTED))
+                    layoutParams = LinearLayout.LayoutParams(dp(50), ViewGroup.LayoutParams.WRAP_CONTENT)
+                }
+            )
+
+            valueView.layoutParams = LinearLayout.LayoutParams(
+                0,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                1f
+            )
+            addView(valueView)
+        }
+    }
+
+    private fun addDivider(parent: LinearLayout) {
+        parent.addView(
+            View(this).apply {
+                setBackgroundColor(Color.parseColor(COLOR_DIVIDER))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    dp(1)
+                ).apply {
+                    topMargin = dp(10)
+                    bottomMargin = dp(10)
+                }
+            }
+        )
+    }
+
+    private fun createSecondaryButton(label: String): Button {
+        return Button(this).apply {
+            text = label
+            isAllCaps = false
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.DEFAULT_BOLD
+            letterSpacing = 0.04f
+            setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+            stateListAnimator = null
+            background = createRippleButton(COLOR_CONTROL, COLOR_CONTROL_BORDER, 12)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(46)
+            )
+        }
+    }
+
+    private fun roundedRect(
+        fillHex: String,
+        radiusDp: Int,
+        strokeHex: String? = null,
+        strokeWidthDp: Float = 0f
+    ): GradientDrawable {
+        return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp).toFloat()
+            setColor(Color.parseColor(fillHex))
+            if (strokeHex != null && strokeWidthDp > 0f) {
+                setStroke(
+                    TypedValue.applyDimension(
+                        TypedValue.COMPLEX_UNIT_DIP,
+                        strokeWidthDp,
+                        resources.displayMetrics
+                    ).toInt().coerceAtLeast(1),
+                    Color.parseColor(strokeHex)
+                )
+            }
+        }
+    }
+
+    private fun createRippleButton(fillHex: String, strokeHex: String, radiusDp: Int): RippleDrawable {
+        val content = roundedRect(fillHex, radiusDp, strokeHex, 1f)
+        val mask = roundedRect("#FFFFFF", radiusDp)
+        return RippleDrawable(
+            ColorStateList.valueOf(Color.parseColor(COLOR_RIPPLE_LIGHT)),
+            content,
+            mask
+        )
+    }
+
+    private fun createGradientRippleButton(topHex: String, bottomHex: String, radiusDp: Int): RippleDrawable {
+        val content = GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(Color.parseColor(topHex), Color.parseColor(bottomHex))
+        ).apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp).toFloat()
+            setStroke(dp(1), Color.parseColor("#F87171"))
+        }
+        val mask = roundedRect("#FFFFFF", radiusDp)
+        return RippleDrawable(
+            ColorStateList.valueOf(Color.parseColor(COLOR_RIPPLE_LIGHT)),
+            content,
+            mask
+        )
+    }
+
+    private fun styleScanButton(connected: Boolean) {
+        if (!::scanButton.isInitialized) return
+        if (connected) {
+            scanButton.background = createRippleButton(COLOR_GREEN_BG, COLOR_GREEN_BORDER, 12)
+            scanButton.setTextColor(Color.parseColor(COLOR_GREEN))
+        } else {
+            scanButton.background = createRippleButton(COLOR_CONTROL, COLOR_CONTROL_BORDER, 12)
+            scanButton.setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+        }
+    }
+
+    private fun applyBleStatusVisual(status: String) {
+        if (!::bleDot.isInitialized) return
+        val color = when {
+            status.contains("error", ignoreCase = true) ||
+                status.contains("failed", ignoreCase = true) ||
+                status.contains("OFF", ignoreCase = true) ||
+                status.contains("Stopped", ignoreCase = true) -> COLOR_RED_TOP
+            status.contains("connected", ignoreCase = true) ||
+                status.contains("ready", ignoreCase = true) ||
+                status.contains("transmitted", ignoreCase = true) ||
+                status.contains("advertising", ignoreCase = true) -> COLOR_GREEN
+            status.contains("received", ignoreCase = true) -> COLOR_RED_TOP
+            status.contains("search", ignoreCase = true) ||
+                status.contains("scan", ignoreCase = true) ||
+                status.contains("found", ignoreCase = true) ||
+                status.contains("connecting", ignoreCase = true) -> COLOR_CYAN
+            else -> COLOR_AMBER
+        }
+        setDotColor(bleDot, color)
+    }
+
+    private fun updateGpsBadge(label: String, textHex: String, bgHex: String, borderHex: String) {
+        if (!::gpsBadge.isInitialized) return
+        gpsBadge.text = label
+        gpsBadge.setTextColor(Color.parseColor(textHex))
+        gpsBadge.background = roundedRect(bgHex, 20, borderHex, 1f)
     }
 
     // =========================================================
@@ -905,6 +1198,7 @@ class MainActivity : AppCompatActivity() {
 
             locationStatus.text =
                 "Location permission required"
+            updateGpsBadge("NO PERM", COLOR_RED_TOP, COLOR_RED_BG, COLOR_RED_BORDER)
 
             return
         }
@@ -936,6 +1230,7 @@ class MainActivity : AppCompatActivity() {
 
             locationStatus.text =
                 "Location is OFF"
+            updateGpsBadge("OFF", COLOR_RED_TOP, COLOR_RED_BG, COLOR_RED_BORDER)
 
             Toast.makeText(
                 this,
@@ -959,6 +1254,7 @@ class MainActivity : AppCompatActivity() {
 
         locationStatus.text =
             "Acquiring location..."
+        updateGpsBadge("SCANNING", COLOR_CYAN, "#0F2433", "#1E4B6B")
 
         /*
          * First check cached locations.
@@ -1020,6 +1316,7 @@ class MainActivity : AppCompatActivity() {
 
                                 locationStatus.text =
                                     "Unable to acquire location"
+                                updateGpsBadge("NO FIX", COLOR_AMBER, "#261D0D", "#5B4318")
                             }
                         }
                     }
@@ -1032,6 +1329,7 @@ class MainActivity : AppCompatActivity() {
 
                     locationStatus.text =
                         "Location permission error"
+                    updateGpsBadge("ERROR", COLOR_RED_TOP, COLOR_RED_BG, COLOR_RED_BORDER)
 
                     return
                 }
@@ -1051,6 +1349,7 @@ class MainActivity : AppCompatActivity() {
 
                 locationStatus.text =
                     "Unable to acquire location"
+                updateGpsBadge("NO FIX", COLOR_AMBER, "#261D0D", "#5B4318")
             }
 
         } else {
@@ -1062,6 +1361,7 @@ class MainActivity : AppCompatActivity() {
 
                 locationStatus.text =
                     "Unable to acquire location"
+                updateGpsBadge("NO FIX", COLOR_AMBER, "#261D0D", "#5B4318")
             }
         }
     }
@@ -1113,6 +1413,7 @@ class MainActivity : AppCompatActivity() {
 
                         locationStatus.text =
                             "Unable to acquire location"
+                        updateGpsBadge("NO FIX", COLOR_AMBER, "#261D0D", "#5B4318")
                     }
                 }
             }
@@ -1123,6 +1424,7 @@ class MainActivity : AppCompatActivity() {
 
             locationStatus.text =
                 "Location permission error"
+            updateGpsBadge("ERROR", COLOR_RED_TOP, COLOR_RED_BG, COLOR_RED_BORDER)
         }
     }
 
@@ -1212,11 +1514,14 @@ class MainActivity : AppCompatActivity() {
                 location.longitude,
                 location.accuracy
             )
+        locationStatus.setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+        updateGpsBadge("GPS LOCKED", COLOR_GREEN, COLOR_GREEN_BG, COLOR_GREEN_BORDER)
 
         LocationHub.updateLocation(location)
 
         sosStatus.text =
             "GPS acquired — SOS ready"
+        setDotColor(sosStatusDot, COLOR_GREEN)
     }
 
     // =========================================================
@@ -1281,6 +1586,7 @@ class MainActivity : AppCompatActivity() {
         // Keep button enabled; BluetoothManager queues multiple SOS packets.
         sendSosButton.isEnabled = true
         sosStatus.text = "🚨 SOS QUEUED / TRANSMITTING..."
+        setDotColor(sosStatusDot, COLOR_RED_TOP)
 
         val meshPacket = MeshPacket.create(message)
         service.sendSOS(meshPacket)
@@ -1346,6 +1652,7 @@ class MainActivity : AppCompatActivity() {
         } catch (error: Exception) {
             Log.e("MainActivity", "Failed to start MeshForegroundService: ${error.message}")
             bluetoothStatus.text = "Bluetooth: Unable to start mesh service"
+            setDotColor(bleDot, COLOR_RED_TOP)
             return
         }
 
@@ -1353,6 +1660,7 @@ class MainActivity : AppCompatActivity() {
 
         sendSosButton.isEnabled = true
         sosStatus.text = "SOS ready — press SEND SOS"
+        setDotColor(sosStatusDot, COLOR_GREEN)
     }
 
     // =========================================================
@@ -1371,13 +1679,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun addSpace(
         parent: LinearLayout,
-        height: Int = 16
+        heightDp: Int = 12
     ) {
         val space = Space(this)
         space.layoutParams =
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                height
+                dp(heightDp)
             )
         parent.addView(space)
     }
